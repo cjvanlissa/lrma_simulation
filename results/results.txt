@@ -1,0 +1,8 @@
+SIMULATION 2026: ANALYSIS SUMMARY
+ ============================================= 
+
+Simulation runtime: 15.28435 
+
+Replications: 21600 
+Algorithms: rma, 2step_min, 2step_1se, las, hs, lrma_min, lrma_1se 
+

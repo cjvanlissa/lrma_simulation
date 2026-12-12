@@ -1,0 +1,16 @@
+.Rhistory
+.Rprofile
+*.csv
+*.sav
+*.sas7bdat
+*.xlsx
+*.xls
+*.pdf
+*.fff
+*.log
+*.tex
+output/*
+!output/summarydata.RData
+!output/sim_results_*.RData
+!output/sessioninfo.txt
+.Rproj.user

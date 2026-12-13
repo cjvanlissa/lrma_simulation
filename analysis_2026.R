@@ -2,22 +2,75 @@
 library(data.table)
 library(ggplot2)
 
-input_file <- list.files(path = "simulation_2026/output", pattern = "^sim_results", full.names = T)
-outdir <- "simulation_2026/results"
+files <- list.files("output", pattern = "^sim_results_.*_extended\\.RData$",
+                    full.names = TRUE)
+if (!length(files)) stop("No extended simulation results found in output/.")
+# On Windows, ctime is creation time; on Unix it is metadata-change time.
+if (.Platform$OS.type != "windows") {
+  warning("Creation time is not portable in base R; using modification time.")
+  times <- file.info(files)$mtime
+} else {
+  times <- file.info(files)$ctime
+}
+if (all(is.na(times))) stop("No usable file timestamps.")
+input_file <- files[which.max(times)]
+message("Reading ", input_file)
+outdir <- "results"
 dir.create(outdir, recursive = TRUE, showWarnings = FALSE)
-f <- list.files(path = outdir, full.names = T)
-file.remove(f)
-dat <- readRDS(input_file)
-dat[, (grep("lrma(_min|_1se)?$", names(dat), value = TRUE)) := NULL]
-setnames(dat, old = grep("lrma_new", names(dat), value = TRUE), new = gsub("lrma_new", "lrma", grep("lrma_new", names(dat), value = TRUE)))
+dat <- as.data.table(readRDS(input_file))
+# Prefer the new LRMA implementation, if present.
+new_cols <- grep("_lrma_new(_min|_1se)?$", names(dat), value = TRUE)
+if (length(new_cols)) {
+  old_cols <- grep("_lrma(_min|_1se)?$", names(dat), value = TRUE)
+  if (length(old_cols)) dat[, (old_cols) := NULL]
+  setnames(dat, new_cols, sub("_lrma_new", "_lrma", new_cols, fixed = TRUE))
+}
 
 # Map the names produced by the simulation's result_names convention.
-algorithms <- c("rma", "2step_min", "2step_1se", "las", "hs", "lrma_min", "lrma_1se")
+algorithms <- c(
+  "rma",
+  "2step_min",
+  "2step_1se",
+  "las",
+  "hs",
+  "lrma_min",
+  "lrma_1se"
+)
+algorithm_labels <- c(
+  rma = "RMA",
+  bivariate_selection = "Bivariate",
+  stepwise = "stepwise",
+  `2step_min` = "Two-step (min)",
+  `2step_1se` = "Two-step (1SE)",
+  las = "BRMA (LASSO)",
+  hs = "BRMA (HS)",
+  lrma_min = "LRMA (min)",
+  lrma_1se = "LRMA (1SE)",
+  `2step` = "Two-step",
+  lrma = "LRMA"
+)
+label_algorithm <- function(x) {
+  ids <- as.character(x)
+  labels <- unname(algorithm_labels[ids])
+  if (anyNA(labels)) stop("Unknown algorithm: ", paste(unique(ids[is.na(labels)]), collapse = ", "))
+  labels
+}
+algorithm_scales <- function() {
+  list(
+    scale_color_manual(values = setNames(gray(seq(.1, .7, length.out = length(algorithms))), algorithms),
+                       breaks = algorithms, labels = label_algorithm),
+    scale_shape_manual(values = setNames(c(16, 17, 15, 18, 0, 1, 2, 5, 6), algorithms),
+                       breaks = algorithms, labels = label_algorithm),
+    scale_linetype_manual(values = setNames(c("solid", "dashed", "dotted", "dotdash", "longdash", "twodash", "solid", "dashed", "dotdash"), algorithms),
+                          breaks = algorithms, labels = label_algorithm)
+  )
+}
+
 conditions <- intersect(c("k_train", "vi", "r2", "moderators", "model"), names(dat))
 
 dat[, true_tau2 := 1]
 dat[, true_beta := sqrt(as.numeric(as.character(r2)) / (1 - as.numeric(as.character(r2))) *
-                            true_tau2 / fifelse(as.character(model) == "x[, 1]^3", 15, 1))]
+                          true_tau2 / fifelse(as.character(model) == "x[, 1]^3", 15, 1))]
 
 # Read algorithm-specific outputs into a tidy table.
 parts <- lapply(algorithms, function(a) {
@@ -55,10 +108,17 @@ summarize_distribution <- function(x) {
     p2_5 = unname(quantile(x, .025)) ,
     p97_5 = unname(quantile(x, .975)))
 }
-write_csv <- function(x, name) fwrite(x, file.path(outdir, name))
+write_csv <- function(x, name) {
+  z <- copy(x)
+  if ("algorithm" %in% names(z)) {
+    z[, algorithm_id := as.character(algorithm)]
+    z[, algorithm := label_algorithm(algorithm_id)]
+  }
+  fwrite(z, file.path(outdir, name))
+}
 
 # 1. Overall test R2
-r2 <- dat[, .SD, .SDcols = c("rownum", grep("^r2.", names(dat), value = TRUE))]
+r2 <- dat[, .SD, .SDcols = c("rownum", grep("^r2\\.(train|test)_", names(dat), value = TRUE))]
 r2 <- r2[, (paste0("r2.diff_", algorithms)) := lapply(algorithms, function(v){get(paste0("r2.test_", v)) - get(paste0("r2.train_", v))})]
 r2 <- melt(r2, id.vars = "rownum")
 r2[, variable := factor(variable)]
@@ -75,7 +135,7 @@ write_csv(r2_overall, "01_r2_overall.csv")
 
 # 2. Marginal R2 by one condition at a time
 
-r2 <- dat[, .SD, .SDcols = c("rownum", conditions, grep("^r2\\.", names(dat), value = TRUE))]
+r2 <- dat[, .SD, .SDcols = c("rownum", conditions, grep("^r2\\.(train|test)_", names(dat), value = TRUE))]
 r2 <- r2[, (paste0("r2.diff_", algorithms)) := lapply(algorithms, function(v){get(paste0("r2.test_", v)) - get(paste0("r2.train_", v))})]
 r2 <- melt(r2, id.vars = c("rownum", conditions))
 r2[, variable := factor(variable)]
@@ -152,7 +212,7 @@ g_r2 <- ggplot(plot_r2, aes(factor_level, value, group = algorithm,
   geom_line(na.rm = TRUE, linewidth = .55) + geom_point(na.rm = TRUE, size = 1.7) +
   facet_grid(~ condition, scales = "free_x", space = "free_x") +
   scale_x_discrete(labels = function(x) sub("^.*?__", "", x)) +
-  scale_color_manual(values = setNames(gray(seq(.1, .8, length.out = length(algorithms))), algorithms)) +
+  algorithm_scales() +
   #scale_shape_manual(values = setNames(c(16, 17, 15, 18, 0, 1, 2), algorithms)) +
   #scale_linetype_manual(values = setNames(c("solid", "dashed", "dotted", "dotdash", "longdash", "twodash", "solid"), algorithms)) +
   labs(x = NULL, y = "Mean test R²", color = "Algorithm", shape = "Algorithm", linetype = "Algorithm") +
@@ -295,6 +355,7 @@ g_selection <- ggplot(
   #     "Sensitivity" = "dotted"
   #   )
   # ) +
+  algorithm_scales() +
   scale_y_continuous(
     limits = c(0, 1),
     breaks = seq(0, 1, 0.25)
@@ -346,7 +407,7 @@ library(data.table)
 library(ggplot2)
 
 # Identify runtime columns automatically
-runtime_cols <- grep("^runtime_", names(dat), value = TRUE)
+runtime_cols <- paste0("runtime_", unique(sub("_(min|1se)$", "", algorithms)))
 
 # Reshape to long format
 runtime_long <- melt(
@@ -371,6 +432,7 @@ runtime_long[, algorithm := reorder(algorithm, runtime, median)]
 g_speed <- ggplot(runtime_long, aes(x = algorithm, y = runtime)) +
   geom_boxplot(fill = "steelblue", alpha = 0.7) +
   scale_y_log10() +
+  scale_x_discrete(labels = label_algorithm) +
   labs(
     x = "Algorithm",
     y = "Runtime (seconds, log scale)",
@@ -378,19 +440,23 @@ g_speed <- ggplot(runtime_long, aes(x = algorithm, y = runtime)) +
   ) +
   theme_bw() +
   theme(
-    legend.position = "none"
+    legend.position = "none",
+    axis.text.x = element_text(angle = 45, hjust = 1)
   )
-ggsave("g_speed.pdf", g_speed, "pdf", width = 4, height = 4, units = "cm")
+ggsave(file.path(outdir, "g_speed.pdf"), g_speed, device = "pdf", width = 15, height = 10, units = "cm")
 speed_summary <- runtime_long[, summarize_distribution(runtime), by = .(algorithm)]
 
 write_csv(speed_summary, "08_speed_ratios_overall.csv")
 
-sim_time <- readLines(file.path(outdir, "../time.log"))
-sim_time <- as.POSIXct(sim_time)
-sim_time <- abs(do.call(difftime, c(as.list(sim_time), list(units = "hours"))))
+time_file <- file.path("output", "time.log")
+sim_time <- NA_real_
+if (file.exists(time_file)) {
+  times <- as.POSIXct(readLines(time_file))
+  if (length(times) >= 2L) sim_time <- abs(difftime(tail(times, 1), times[1], units = "hours"))
+}
 # Text report
 sink(file.path(outdir, "results.txt"))
 cat("SIMULATION 2026: ANALYSIS SUMMARY\n", strrep("=", 45), "\n\n")
 cat("Simulation runtime:", sim_time, "\n\n")
-cat("Replications:", uniqueN(dat$rownum), "\nAlgorithms:", paste(algorithms, collapse = ", "), "\n\n")
+cat("Replications:", uniqueN(dat$rownum), "\nAlgorithms:", paste(label_algorithm(algorithms), collapse = ", "), "\n\n")
 sink()

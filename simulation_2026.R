@@ -8,14 +8,19 @@ library(glmnet)
 library(metafor)
 library(doSNOW)
 lapply(packagenames, library, character.only = TRUE)
-
-outdir <- "simulation_2026/output"
+source("sim_data.R")
+outdir <- "output"
 dir.create(outdir)
-f <- list.files(outdir, full.names = T)
-file.remove(f)
+f <- list.files(
+  outdir,
+  pattern = "^out_[0-9]+\\.rds$",
+  full.names = TRUE
+)
+
+unlink(f)
 # Load simulation functions from source -----------------------------------
-source("./simulation_2026/model_accuracy.R")
-source("simulation_2026/run_models.R")
+source("model_accuracy.R")
+source("run_models.R")
 
 hyper_parameters <- list(
   reps = seq_len(100),
@@ -42,65 +47,17 @@ for (i in 2:length(seeds)) {
 
 summarydata$seed <- seeds
 
-sim_data <- function(k_train, vi, r2, moderators, model) {
-
-  k_total <- k_train + 100L
-
-  x <- matrix(
-    rnorm(k_total * moderators),
-    nrow = k_total
-  )
-
-  # True moderator function
-  f_x <- switch(
-    model,
-    "x[, 1]"   = x[, 1],
-    "x[, 1]^3" = x[, 1]^3
-  )
-
-  # Fix residual heterogeneity
-  tau2 <- 1
-
-  # Population variance of the moderator function
-  var_fx <- if (model == "x[, 1]") 1 else 15
-
-  # Scale moderator effect to obtain target R2
-  beta <- sqrt(
-    (r2 / (1 - r2)) * tau2 / var_fx
-  )
-
-  f_x <- beta * f_x
-
-  # Sampling variances
-  vi_indiv <- runif(
-    k_total,
-    min = .0005,
-    max = vi
-  )
-
-  # Observed effects
-  y <- f_x + rnorm(
-    k_total,
-    sd = sqrt(tau2 + vi_indiv)
-  )
-
-  data <- data.frame(
-    yi = y,
-    vi = vi_indiv,
-    x
-  )
-
-  list(
-    training = data[seq_len(k_train), ],
-    testing = data[k_train + seq_len(100L), ],
-    true_tau2 = tau2,
-    true_beta = beta
-  )
-}
-
 saveRDS(summarydata, file = file.path(outdir, "summarydata.RData"))
 
 cl<-makeCluster(30) #change the 2 to your number of CPU cores
+parallel::clusterCall(cl, function(paths) {
+  .libPaths(paths)
+  .libPaths()
+}, .libPaths())
+parallel::clusterEvalQ(cl, {
+  options(mc.cores = 1L)
+  NULL
+})
 registerDoSNOW(cl)
 
 # Run a random sample of test iterations
@@ -109,16 +66,16 @@ registerDoSNOW(cl)
 writeLines(as.character(unclass(sessionInfo())), file.path(outdir, "sessioninfo.txt"))
 max_mods <- max(summarydata$moderators)
 write(as.character(Sys.time()), file.path(outdir, "time.log"))
-foreach(rownum = 1:nrow(summarydata), .packages = c("pema", "sn", "rstan", "glmnet", "lrma"), .errorhandling = "remove", .final = function(x) NULL) %dopar% {
+foreach(rownum = 1:nrow(summarydata), .packages = c("pema", "sn", "rstan", "glmnet", "lrma", "metafor"), .errorhandling = "remove", .final = function(x) NULL) %dopar% {
   # rownum <- sample.int(nrow(summarydata), 1L)
-  .Random.seed <- seeds[rownum][[1]]
+  assign(".Random.seed", seeds[[rownum]], envir = .GlobalEnv)
   data <- do.call(sim_data, as.list(summarydata[rownum, c("k_train", "vi", "r2", "moderators", "model")]))
 
   result_rma <- run_rma(data, max_mods = max_mods)
   result_2step <- run_2step(data, max_mods = max_mods)
   result_las <- run_brma_las(data, max_mods = max_mods)
   result_hs  <- run_brma_hs(data, max_mods = max_mods)
-  folds <- sample.int(5, size = nrow(data$training), replace = TRUE)
+  folds <- sample(rep(seq_len(5), length.out = nrow(data$training)))
   result_lrma_new <- run_lrma_new(data, max_mods = max_mods, folds = folds)
   lambdas <- attr(result_lrma_new, "lambda")
   result_lrma <- run_lrma(data, max_mods = max_mods, lambdas = if(!is.null(lambdas)){lambdas}else{NULL}, folds = folds)
@@ -143,7 +100,6 @@ rm(cl)
 
 # End of simulation -------------------------------------------------------
 
-stop("End of simulation")
 
 # Merge files -------------------------------------------------------------
 library(data.table)
@@ -210,25 +166,13 @@ result_names <- c(
 setnames(tab, names(tab), result_names)
 setorderv(tab, cols = c("rownum"), order=1L, na.last=FALSE)
 setorderv(res, cols = c("rownum"), order=1L, na.last=FALSE)
-merged <- cbind(res, tab)
+merged <- merge(
+  res,
+  tab,
+  by = "rownum",
+  all.x = TRUE,
+  sort = TRUE
+)
 
 
 saveRDS(merged, file.path(outdir, paste0("sim_results_", Sys.Date(), ".RData")))
-
-vars <- grep("^beta1", names(merged), value = TRUE)
-merged[, true_beta_linear := c(3, 1)[(model == "x[, 1]")+1L]*true_beta]
-merged[, (gsub("beta1_", "bias_beta_", vars)) := lapply(.SD, function(x){(x-true_beta_linear)}), .SDcols = vars]
-
-vars <- grep("^tau2_", names(merged), value = TRUE)
-merged[, (gsub("tau2_", "bias_tau2_", vars)) := lapply(.SD, function(x){(x-1)}), .SDcols = vars]
-
-colMeans(is.na(merged))
-merged[, lapply(.SD, function(x)mean(abs(x), na.rm = T)), .SDcols = grep("bias_beta", names(merged))]
-merged[, lapply(.SD, function(x)mean(abs(x), na.rm = T)), .SDcols = grep("bias_tau2_", names(merged))]
-
-merged[, lapply(.SD, mean, na.rm = T), .SDcols = grep("selected1", names(merged))]
-
-merged[, lapply(.SD, mean, na.rm = T), .SDcols = grep("selected2", names(merged))]
-
-merged[, lapply(.SD, mean, na.rm = T), .SDcols = grep("r2.test", names(merged))]
-merged[, lapply(.SD, mean, na.rm = T), .SDcols = grep("runtime", names(merged))]

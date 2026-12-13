@@ -375,5 +375,174 @@ run_lrma_new <- function(data, folds, max_mods = 6) {
   return(out)
 }
 
+run_stepwise <- function(data,
+                         max_mods,
+                         alpha = .05,
+                         method = "REML") {
+
+  start <- proc.time()[["elapsed"]]
+
+  train <- data$training
+  test <- data$testing
+
+  mods <- setdiff(names(train), c("yi", "vi"))
+  selected <- mods
+
+  # Backward stepwise selection
+  repeat {
+
+    if (length(selected) == 0L) {
+
+      fit <- metafor::rma(
+        yi, vi,
+        data = train,
+        method = method
+      )
+
+      break
+    }
+
+    fit <- metafor::rma(
+      yi, vi,
+      mods = reformulate(selected),
+      data = train,
+      method = method
+    )
+
+    # Exclude intercept from selection
+    pvals <- fit$pval[-1L]
+
+    # Stop when all remaining moderators are significant
+    if (all(pvals < alpha)) {
+      break
+    }
+
+    # Remove the least significant moderator
+    selected <- selected[-which.max(pvals)]
+  }
+
+  runtime <- proc.time()[["elapsed"]] - start
+
+  # Training accuracy
+  accuracy_train <- model_accuracy(
+    fit = fit,
+    observed = train$yi
+  )
+
+  # Test accuracy
+  accuracy_test <- model_accuracy(
+    fit = fit,
+    newdata = test[, selected, drop = FALSE],
+    observed = test$yi,
+    ymean = mean(train$yi)
+  )
+
+  # Coefficient of the relevant moderator
+  beta1 <- if (mods[1L] %in% selected) {
+    unname(coef(fit)[mods[1L]])
+  } else {
+    0
+  }
+
+  # Selection indicators
+  selection <- rep(NA_real_, max_mods)
+  selection[seq_along(mods)] <- as.numeric(mods %in% selected)
+
+  c(
+    accuracy_train,
+    accuracy_test,
+    tau2 = fit$tau2,
+    beta1 = beta1,
+    selection,
+    runtime = runtime
+  )
+}
+
+run_bivariate_selection <- function(data,
+                                    max_mods,
+                                    alpha = .05,
+                                    method = "REML") {
+
+  start <- proc.time()[["elapsed"]]
+
+  train <- data$training
+  test <- data$testing
+
+  mods <- setdiff(names(train), c("yi", "vi"))
+
+  # Bivariate moderator screening
+  pvals <- vapply(mods, function(mod) {
+
+    fit <- metafor::rma(
+      yi = yi,
+      vi = vi,
+      mods = reformulate(mod),
+      data = train,
+      method = method
+    )
+
+    fit$pval[2L]
+
+  }, numeric(1))
+
+  selected <- mods[pvals < alpha]
+
+  # Fit final multivariable model
+  if (length(selected)) {
+
+    fit <- metafor::rma(
+      yi = yi,
+      vi = vi,
+      mods = reformulate(selected),
+      data = train,
+      method = method
+    )
+
+  } else {
+
+    fit <- metafor::rma(
+      yi = yi,
+      vi = vi,
+      data = train,
+      method = method
+    )
+  }
+
+  runtime <- proc.time()[["elapsed"]] - start
+
+  # Training accuracy
+  accuracy_train <- model_accuracy(
+    fit = fit,
+    observed = train$yi
+  )
+
+  # Test accuracy
+  accuracy_test <- model_accuracy(
+    fit = fit,
+    newdata = test[, selected, drop = FALSE],
+    observed = test$yi,
+    ymean = mean(train$yi)
+  )
+
+  # Extract coefficient of the relevant moderator
+  beta1 <- if (mods[1L] %in% selected) {
+    unname(coef(fit)[mods[1L]])
+  } else {
+    0
+  }
+
+  # Selection indicators, padded with NA for absent moderators
+  selection <- rep(NA_real_, max_mods)
+  selection[seq_along(mods)] <- as.numeric(mods %in% selected)
+
+  c(
+    accuracy_train,
+    accuracy_test,
+    tau2 = fit$tau2,
+    beta1 = beta1,
+    selection,
+    runtime = runtime
+  )
+}
 
 

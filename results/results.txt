@@ -1,7 +1,7 @@
 SIMULATION 2026: ANALYSIS SUMMARY
  ============================================= 
 
-Simulation runtime: 24.04767 
+Simulation runtime: 35.5414 
 
 Replications: 21600 
 Algorithms: RMA, Two-step (min), Two-step (1SE), BRMA (LASSO), BRMA (HS), LRMA (min), LRMA (1SE) 

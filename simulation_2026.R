@@ -8,7 +8,93 @@ library(glmnet)
 library(metafor)
 library(doSNOW)
 lapply(packagenames, library, character.only = TRUE)
-source("sim_data.R")
+sim_data <- function(k_train, i2, vi_sd, r2,
+                     moderators, model, rho) {
+
+  k_total <- k_train + 100L
+  n_relevant <- 6L
+
+  stopifnot(moderators == 12L)
+
+  # Generate correlated standard normal moderators
+  Sigma <- matrix(rho, moderators, moderators)
+  diag(Sigma) <- 1
+
+  x <- matrix(
+    rnorm(k_total * moderators),
+    nrow = k_total
+  ) %*% chol(Sigma)
+  colnames(x) <- paste0("X", seq_len(moderators))
+  x_rel <- x[, seq_len(n_relevant), drop = FALSE]
+
+  # True moderator function
+  f_x <- switch(
+    model,
+    linear = rowSums(x_rel),
+    cubic = rowSums(x_rel^3),
+    stop("Unknown population model.")
+  )
+
+  # Residual heterogeneity
+  tau2 <- 1
+
+  # Population variance of the systematic component
+  var_fx <- switch(
+    model,
+    linear = {
+      n_relevant +
+        n_relevant * (n_relevant - 1) * rho
+    },
+    cubic = {
+      15 * n_relevant +
+        n_relevant * (n_relevant - 1) *
+        (9 * rho + 6 * rho^3)
+    }
+  )
+
+  # Scale coefficients to obtain target population R2
+  beta <- sqrt(
+    (r2 / (1 - r2)) * tau2 / var_fx
+  )
+
+  f_x <- beta * f_x
+
+  # Median sampling variance based on typical I2
+  vi_median <- tau2 * (1 - i2) / i2
+
+  # Positively skewed sampling variances
+  vi_indiv <- rlnorm(
+    k_total,
+    meanlog = log(vi_median),
+    sdlog = vi_sd
+  )
+
+  # Generate true study-specific effect sizes
+  theta <- f_x + rnorm(k_total, sd = sqrt(tau2))
+
+  # Generate observed effect sizes
+  y <- theta + rnorm(k_total, sd = sqrt(vi_indiv))
+
+  data <- data.frame(
+    yi = y,
+    vi = vi_indiv,
+    x
+  )
+
+  train <- seq_len(k_train)
+  test <- k_train + seq_len(100L)
+
+  list(
+    training = data[train, ],
+    testing = data[test, ],
+    theta_train = theta[train],
+    theta_test = theta[test],
+    fx_train = f_x[train],
+    fx_test = f_x[test],
+    true_tau2 = tau2,
+    true_beta = beta
+  )
+}
 outdir <- "output"
 dir.create(outdir)
 f <- list.files(
@@ -25,10 +111,12 @@ source("run_models.R")
 hyper_parameters <- list(
   reps = seq_len(100),
   k_train = c(20L, 50L, 100L, 200L),
-  vi = c(.001, .01, .1),
-  r2 = c(0.05, 0.20, 0.50),
-  moderators = c(2L, 4L, 6L),
-  model = c("x[, 1]", "x[, 1]^3")
+  i2 = c(.25, .50, .90),
+  vi_sd = c(.5, 1.5),
+  r2 = c(.05, .20, .50),
+  moderators = 12L,
+  rho = c(0, .3, .7),
+  model = c("linear", "cubic")
 )
 
 summarydata <- expand.grid(hyper_parameters, stringsAsFactors = FALSE)
@@ -65,53 +153,17 @@ registerDoSNOW(cl)
 
 writeLines(as.character(unclass(sessionInfo())), file.path(outdir, "sessioninfo.txt"))
 max_mods <- max(summarydata$moderators)
-write(as.character(Sys.time()), file.path(outdir, "time.log"))
-foreach(rownum = 1:nrow(summarydata), .packages = c("pema", "sn", "rstan", "glmnet", "lrma", "metafor"), .errorhandling = "remove", .final = function(x) NULL) %dopar% {
-  # rownum <- sample.int(nrow(summarydata), 1L)
-  assign(".Random.seed", seeds[[rownum]], envir = .GlobalEnv)
-  data <- do.call(sim_data, as.list(summarydata[rownum, c("k_train", "vi", "r2", "moderators", "model")]))
+# Define simulation output structure ---------------------------------------
 
-  result_rma <- run_rma(data, max_mods = max_mods)
-  result_2step <- run_2step(data, max_mods = max_mods)
-  result_las <- run_brma_las(data, max_mods = max_mods)
-  result_hs  <- run_brma_hs(data, max_mods = max_mods)
-  folds <- sample(rep(seq_len(5), length.out = nrow(data$training)))
-  result_lrma_new <- run_lrma_new(data, max_mods = max_mods, folds = folds)
-  lambdas <- attr(result_lrma_new, "lambda")
-  result_lrma <- run_lrma(data, max_mods = max_mods, lambdas = if(!is.null(lambdas)){lambdas}else{NULL}, folds = folds)
-
-  out <- do.call(c, list(
-    rownum,
-    data$true_tau2,
-    data$true_beta,
-    result_rma,
-    result_2step,
-    result_las,
-    result_hs,
-    result_lrma,
-    result_lrma_new
-  ))
-  saveRDS(out, file.path(outdir, paste0("out_", rownum, ".rds")), compress = FALSE)
-}
-write(as.character(Sys.time()), file.path(outdir, "time.log"), append = TRUE)
-#Close cluster
-stopCluster(cl)
-rm(cl)
-
-# End of simulation -------------------------------------------------------
-
-
-# Merge files -------------------------------------------------------------
-library(data.table)
-res <- as.data.table(readRDS(file.path(outdir, "summarydata.RData")))
-
-f <- list.files(path = outdir, pattern = "^out_", full.names = TRUE)
-tab <- lapply(f, readRDS)
-tab <- do.call(rbind, tab)
-tab <- data.table(tab)
-names(tab) <- paste0("X", seq_len(ncol(tab)))
-
-accuracy_metrics <- c("r2", "mse", "r_actual_pred")
+accuracy_metrics <- c(
+  "r2",
+  "mse",
+  "r_actual_pred",
+  "mse_theta",
+  "mse_fx",
+  "relative_error",
+  "r2_fx"
+)
 
 fit_names <- function(model) {
   c(
@@ -161,11 +213,106 @@ result_names <- c(
   bayes_names("las", max_mods),
   bayes_names("hs", max_mods),
   cv_names("lrma", max_mods),
-  cv_names("lrma_new", max_mods)
+  standard_names("bivariate_selection", max_mods),
+  standard_names("stepwise", max_mods),
+  cv_names("bsma", max_mods)
 )
-setnames(tab, names(tab), result_names)
-setorderv(tab, cols = c("rownum"), order=1L, na.last=FALSE)
-setorderv(res, cols = c("rownum"), order=1L, na.last=FALSE)
+
+stopifnot(!anyDuplicated(result_names))
+write(as.character(Sys.time()), file.path(outdir, "time.log"))
+foreach(
+  rownum = seq_len(nrow(summarydata)),
+  .packages = c("pema", "rstan", "glmnet", "lrma", "metafor"),
+  .errorhandling = "remove",
+  .final = function(x) NULL
+) %dopar% {
+
+  assign(".Random.seed", seeds[[rownum]], envir = .GlobalEnv)
+
+  data <- do.call(
+    sim_data,
+    as.list(summarydata[rownum, c(
+      "k_train", "i2", "vi_sd", "r2",
+      "moderators", "model", "rho"
+    )])
+  )
+  folds <- sample(
+    rep(seq_len(5), length.out = nrow(data$training))
+  )
+
+  result_rma <- run_rma(data, max_mods = max_mods)
+  result_2step <- run_2step(data, max_mods = max_mods, folds = folds)
+  result_las <- run_brma_las(data, max_mods = max_mods)
+  result_hs <- run_brma_hs(data, max_mods = max_mods)
+  result_lrma <- run_lrma(data, max_mods = max_mods, folds = folds)
+  result_bivariate <- run_bivariate_selection(data, max_mods = max_mods)
+  result_stepwise <- run_stepwise(data, max_mods = max_mods)
+  result_bsma <- run_bsma(data, max_mods = max_mods, folds = folds)
+
+  out <- c(
+    rownum,
+    data$true_tau2,
+    data$true_beta,
+    result_rma,
+    result_2step,
+    result_las,
+    result_hs,
+    result_lrma,
+    result_bivariate,
+    result_stepwise,
+    result_bsma
+  )
+
+  stopifnot(length(out) == length(result_names))
+
+  names(out) <- result_names
+
+  saveRDS(
+    out,
+    file.path(outdir, paste0("out_", rownum, ".rds")),
+    compress = FALSE
+  )
+}
+write(as.character(Sys.time()), file.path(outdir, "time.log"), append = TRUE)
+#Close cluster
+stopCluster(cl)
+rm(cl)
+
+# End of simulation -------------------------------------------------------
+
+
+# Merge files -------------------------------------------------------------
+library(data.table)
+res <- as.data.table(readRDS(file.path(outdir, "summarydata.RData")))
+
+f <- list.files(
+  outdir,
+  pattern = "^out_[0-9]+\\.rds$",
+  full.names = TRUE
+)
+
+stopifnot(length(f) > 0L)
+
+tab <- lapply(f, readRDS)
+
+# Validate individual results before combining
+valid <- lengths(tab) == length(result_names)
+
+if (!all(valid)) {
+  stop(
+    "Incorrect output length in: ",
+    paste(basename(f[!valid]), collapse = ", ")
+  )
+}
+
+tab <- as.data.table(do.call(rbind, tab))
+setnames(tab, result_names)
+
+stopifnot(
+  !anyDuplicated(tab$rownum),
+  all(tab$rownum %in% res$rownum)
+)
+
 merged <- merge(
   res,
   tab,
@@ -174,5 +321,10 @@ merged <- merge(
   sort = TRUE
 )
 
+message("Completed replications: ", nrow(tab))
+message("Missing replications: ", nrow(res) - nrow(tab))
 
-saveRDS(merged, file.path(outdir, paste0("sim_results_", Sys.Date(), ".RData")))
+saveRDS(
+  merged,
+  file.path(outdir, paste0("sim_results_", Sys.Date(), ".RData"))
+)

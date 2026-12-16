@@ -1,8 +1,10 @@
 # Simulation 2026: performance comparison
+# With six relevant moderators among twelve candidates, indiscriminately
+# selecting all moderators now yields an F1 score of .667
 library(data.table)
 library(ggplot2)
 
-files <- list.files("output", pattern = "^sim_results_.*_extended\\.RData$",
+files <- list.files("output", pattern = "^sim_results_.*\\.RData$",
                     full.names = TRUE)
 if (!length(files)) stop("No extended simulation results found in output/.")
 # On Windows, ctime is creation time; on Unix it is metadata-change time.
@@ -29,13 +31,18 @@ if (length(new_cols)) {
 # Map the names produced by the simulation's result_names convention.
 algorithms <- c(
   "rma",
+  "bivariate_selection",
+  "stepwise",
   "2step_min",
   "2step_1se",
   "las",
   "hs",
   "lrma_min",
-  "lrma_1se"
+  "lrma_1se",
+  "bsma_min",
+  "bsma_1se"
 )
+
 algorithm_labels <- c(
   rma = "RMA",
   bivariate_selection = "Bivariate",
@@ -47,7 +54,10 @@ algorithm_labels <- c(
   lrma_min = "LRMA (min)",
   lrma_1se = "LRMA (1SE)",
   `2step` = "Two-step",
-  lrma = "LRMA"
+  lrma = "LRMA",
+  bsma_min = "BSMA (min)",
+  bsma_1se = "BSMA (1SE)",
+  bsma = "BSMA"
 )
 label_algorithm <- function(x) {
   ids <- as.character(x)
@@ -66,31 +76,83 @@ algorithm_scales <- function() {
   )
 }
 
-conditions <- intersect(c("k_train", "vi", "r2", "moderators", "model"), names(dat))
+conditions <- c(
+  "k_train",
+  "i2",
+  "vi_sd",
+  "r2",
+  "rho",
+  "model"
+)
 
-dat[, true_tau2 := 1]
-dat[, true_beta := sqrt(as.numeric(as.character(r2)) / (1 - as.numeric(as.character(r2))) *
-                          true_tau2 / fifelse(as.character(model) == "x[, 1]^3", 15, 1))]
+stopifnot(all(conditions %in% names(dat)))
+
+condition_labels <- c(
+  k_train = "Sample Size",
+  i2 = "I²",
+  vi_sd = "Sampling variance SD",
+  r2 = "Population R²",
+  rho = "Correlation",
+  model = "Model"
+)
+
+# Population parameters of the best linear approximation
+dat[, true_beta_linear := fifelse(
+  model == "cubic",
+  3 * true_beta,
+  true_beta
+)]
+
+dat[, true_tau2_linear := fifelse(
+  model == "cubic",
+  true_tau2 + true_beta^2 * (36 + 180 * rho^3),
+  true_tau2
+)]
 
 # Read algorithm-specific outputs into a tidy table.
 parts <- lapply(algorithms, function(a) {
   required <- paste0(c("r2.test_", "mse.test_", "beta1_", "tau2_"), a)
   missing <- setdiff(required, names(dat))
   if (length(missing)) stop("Missing columns for ", a, ": ", paste(missing, collapse = ", "))
-  selection <- paste0("selected", 1:2, "_", a)
+  selection <- paste0("selected", seq_len(12), "_", a)
+
+  if (!all(selection %in% names(dat)))
+    stop("Missing selection indicators for ", a)
+
+  sel <- as.matrix(dat[, ..selection])
+
+  tp <- rowSums(sel[, 1:6, drop = FALSE])
+  fp <- rowSums(sel[, 7:12, drop = FALSE])
+
+  fn <- 6 - tp
+  tn <- 6 - fp
   if (!all(selection %in% names(dat))) stop("Missing selection indicators for ", a)
   runtime_name <- paste0("runtime_", sub("_(min|1se)$", "", a))
   if (!runtime_name %in% names(dat)) stop("Missing runtime column: ", runtime_name)
-  z <- copy(dat[, c("rownum", conditions, "true_tau2", "true_beta"), with = FALSE])
+  z <- copy(dat[, c(
+    "rownum",
+    conditions,
+    "true_tau2",
+    "true_beta",
+    "true_beta_linear",
+    "true_tau2_linear"
+  ), with = FALSE])
   z[, `:=`(
     algorithm = a,
     test_r2 = as.numeric(dat[[paste0("r2.test_", a)]]),
     test_mse = as.numeric(dat[[paste0("mse.test_", a)]]),
     beta1 = as.numeric(dat[[paste0("beta1_", a)]]),
     tau2 = as.numeric(dat[[paste0("tau2_", a)]]),
-    selected1 = as.numeric(dat[[selection[1]]]),
-    selected2 = as.numeric(dat[[selection[2]]]),
-    runtime = as.numeric(dat[[runtime_name]])
+    Sensitivity = tp / 6,
+    Specificity = tn / 6,
+    F1 = 2 * tp / (2 * tp + fp + fn),
+    n_selected = tp + fp,
+    exact_recovery = as.numeric(tp == 6 & fp == 0),
+    runtime = as.numeric(dat[[runtime_name]]),
+    test_mse_theta = dat[[paste0("mse_theta.test_", a)]],
+    test_mse_fx = dat[[paste0("mse_fx.test_", a)]],
+    test_relative_error = dat[[paste0("relative_error.test_", a)]],
+    test_r2_fx = dat[[paste0("r2_fx.test_", a)]]
   )]
   z
 })
@@ -99,14 +161,22 @@ long[, algorithm := factor(algorithm, levels = algorithms)]
 
 # Helper functions
 summarize_distribution <- function(x) {
+
   N <- length(x)
   x <- x[is.finite(x)]
+  n <- length(x)
+
   list(
-    n = length(x)/N,
-    mean = mean(x),
-    sd = sd(x),
-    p2_5 = unname(quantile(x, .025)) ,
-    p97_5 = unname(quantile(x, .975)))
+    n = n,
+    proportion_success = n / N,
+    mean = if (n) mean(x) else NA_real_,
+    sd = if (n > 1L) sd(x) else NA_real_,
+    mcse = if (n > 1L) sd(x) / sqrt(n) else NA_real_,
+    rmse = if (n) sqrt(mean(x^2)) else NA_real_,
+    mae = if (n) mean(abs(x)) else NA_real_,
+    p2_5 = if (n) unname(quantile(x, .025)) else NA_real_,
+    p97_5 = if (n) unname(quantile(x, .975)) else NA_real_
+  )
 }
 write_csv <- function(x, name) {
   z <- copy(x)
@@ -210,7 +280,7 @@ plot_r2[, factor_level := factor(factor_level, levels = plot_order)]
 g_r2 <- ggplot(plot_r2, aes(factor_level, value, group = algorithm,
                             color = algorithm, shape = algorithm, linetype = algorithm)) +
   geom_line(na.rm = TRUE, linewidth = .55) + geom_point(na.rm = TRUE, size = 1.7) +
-  facet_grid(~ condition, scales = "free_x", space = "free_x") +
+  facet_grid(~ condition, scales = "free_x", space = "free_x", labeller = labeller(condition = condition_labels)) +
   scale_x_discrete(labels = function(x) sub("^.*?__", "", x)) +
   algorithm_scales() +
   #scale_shape_manual(values = setNames(c(16, 17, 15, 18, 0, 1, 2), algorithms)) +
@@ -219,51 +289,228 @@ g_r2 <- ggplot(plot_r2, aes(factor_level, value, group = algorithm,
   theme_bw() + theme(legend.position = "bottom", axis.text.x = element_text(angle = 45, hjust = 1))
 ggsave(file.path(outdir, "02_test_r2_marginal.pdf"), g_r2, width = 15, height = 5.5)
 
-# 3. Paired test MSE differences. Positive = lrma lower MSE.
-# paired <- merge(long[algorithm %in% c("lrma_min", "lrma_1se"),
-#                      .(rownum, lrma = as.character(algorithm), mse_lrma = test_mse)],
-#                 long[, .(rownum, comparator = as.character(algorithm), mse_other = test_mse)],
-#                 by = "rownum", allow.cartesian = TRUE)
-# paired <- paired[lrma != comparator]
-# paired[, improvement := mse_other - mse_lrma]
-# paired[, relative_improvement := fifelse(is.finite(mse_other) & mse_other > 0,
-#                                          improvement / mse_other, NA_real_)]
-# paired_summary <- paired[, c(summarize_distribution(improvement),
-#                              .(mean_relative_improvement = if (any(is.finite(relative_improvement)))
-#                                mean(relative_improvement[is.finite(relative_improvement)]) else NA_real_,
-#                                pct_lrma_better = if (any(is.finite(improvement)))
-#                                  100 * mean(improvement[is.finite(improvement)] > 0) else NA_real_)),
-#                          by = .(lrma, comparator)]
-# write_csv(paired_summary, "03_paired_mse_improvements.csv")
-# # Strict winner: ties do not count as unique wins; denominator requires all 7 MSEs.
-# wins <- long[is.finite(test_mse), .(algorithm, test_mse), by = rownum]
-# wins <- wins[, if (.N == length(algorithms)) .(winner = as.character(algorithm[which.min(test_mse)]),
-#                                                n_tied = sum(test_mse == min(test_mse))) else NULL, by = rownum]
-# win_summary <- data.table(algorithm = algorithms)
-# win_summary[, `:=`(
-#   n_wins = vapply(algorithms, function(a) sum(wins$winner == a & wins$n_tied == 1L), integer(1)),
-#   n_complete_replications = nrow(wins)
-# )]
-# win_summary[, proportion_lowest := if (nrow(wins)) n_wins / nrow(wins) else NA_real_]
-#
-# library(rpart)
-# library(rpart.plot)
-# library(svglite)
-#
-# whichbest <- data.table(dat[, .SD, .SDcols = conditions], wins[, .SD, .SDcols = "winner"])
-# set.seed(631)
-# fit <- rpart(as.formula(paste0("winner ~", paste0(conditions, collapse = "+"))), data = whichbest, minbucket = round(.01*nrow(whichbest)))
-#
-# svglite(file.path(outdir, "plot_tree_whichbest.svg"), width = 6, height = 4)
-# rpart.plot(fit)
-# dev.off()
-# write_csv(win_summary, "03_lowest_mse_proportions.csv")
+# 3. Paired relative prediction error comparisons -------------------------
+
+# Positive improvement indicates superior performance of LRMA.
+error_metric <- "test_relative_error"
+
+stopifnot(error_metric %in% names(long))
+stopifnot(!anyDuplicated(long[, .(rownum, algorithm)]))
+
+# Pair LRMA solutions with competing algorithms
+paired <- merge(
+  long[
+    algorithm %in% c("lrma_min", "lrma_1se"),
+    .(
+      rownum,
+      lrma = as.character(algorithm),
+      error_lrma = get(error_metric)
+    )
+  ],
+  long[
+    ,
+    .(
+      rownum,
+      comparator = as.character(algorithm),
+      error_other = get(error_metric)
+    )
+  ],
+  by = "rownum",
+  allow.cartesian = TRUE
+)
+
+paired <- paired[lrma != comparator]
+
+# Retain valid paired observations
+paired <- paired[
+  is.finite(error_lrma) & is.finite(error_other)
+]
+
+paired[, improvement := error_other - error_lrma]
+
+paired[, relative_improvement := fifelse(
+  error_other > 0,
+  improvement / error_other,
+  NA_real_
+)]
+
+# Summarize paired comparisons
+paired_summary <- paired[, c(
+  summarize_distribution(improvement),
+  .(
+    mean_relative_improvement = mean(
+      relative_improvement, na.rm = TRUE
+    ),
+    pct_lrma_better = 100 * mean(improvement > 0),
+    pct_equal = 100 * mean(improvement == 0),
+    pct_lrma_worse = 100 * mean(improvement < 0)
+  )
+), by = .(lrma, comparator)]
+
+# Add informative labels while retaining algorithm identifiers
+paired_summary[, `:=`(
+  lrma_id = lrma,
+  comparator_id = comparator,
+  lrma = label_algorithm(lrma),
+  comparator = label_algorithm(comparator)
+)]
+
+write_csv(
+  paired_summary,
+  "03_paired_prediction_improvements.csv"
+)
+
+
+# Identify the best-performing algorithm per replication ------------------
+
+# Numerical tolerance for identifying tied solutions
+tie_tol <- 1e-10
+
+wins <- long[
+  algorithm %in% algorithms & is.finite(get(error_metric)),
+  .(
+    algorithm = as.character(algorithm),
+    error = get(error_metric)
+  ),
+  by = rownum
+]
+
+# Require valid results for every competing algorithm
+wins <- wins[, {
+
+  if (.N == length(algorithms) &&
+      uniqueN(algorithm) == length(algorithms)) {
+
+    best_error <- min(error)
+
+    tied <- abs(error - best_error) <=
+      tie_tol * max(1, abs(best_error))
+
+    .(
+      winner = if (sum(tied) == 1L) {
+        algorithm[tied]
+      } else {
+        "Tie"
+      },
+      n_tied = sum(tied),
+      best_error = best_error
+    )
+
+  } else {
+    NULL
+  }
+
+}, by = rownum]
+
+
+# Proportion of replications in which each algorithm performs best ---------
+
+win_summary <- data.table(algorithm = algorithms)
+
+win_summary[, `:=`(
+  n_wins = vapply(
+    algorithms,
+    function(a) sum(wins$winner == a),
+    integer(1)
+  ),
+  n_complete_replications = nrow(wins),
+  n_total_replications = uniqueN(long$rownum),
+  n_ties = sum(wins$n_tied > 1L)
+)]
+
+win_summary[, proportion_lowest := fifelse(
+  n_complete_replications > 0,
+  n_wins / n_complete_replications,
+  NA_real_
+)]
+
+write_csv(
+  win_summary,
+  "03_lowest_prediction_error_proportions.csv"
+)
+
+
+# Classification tree predicting the best-performing algorithm ------------
+
+library(rpart)
+library(rpart.plot)
+library(svglite)
+
+# Merge simulation conditions and winning algorithms by replication ID.
+# Exclude tied solutions from the classification tree.
+whichbest <- merge(
+  unique(dat[, c("rownum", conditions), with = FALSE]),
+  wins[n_tied == 1L, .(rownum, winner)],
+  by = "rownum"
+)
+
+whichbest[, winner := factor(
+  label_algorithm(winner),
+  levels = label_algorithm(algorithms)
+)]
+
+whichbest[, winner := droplevels(winner)]
+
+# Treat the population model as categorical
+whichbest[, model := factor(model)]
+
+set.seed(631)
+
+if (nrow(whichbest) > 0L &&
+    nlevels(whichbest$winner) > 1L) {
+
+  fit <- rpart(
+    reformulate(conditions, response = "winner"),
+    data = whichbest,
+    method = "class",
+    control = rpart.control(
+      minbucket = max(1L, round(.01 * nrow(whichbest))),
+      cp = .001,
+      xval = 10
+    )
+  )
+
+  # Prune using the one-standard-error rule
+  cp_table <- fit$cptable
+
+  idx_min <- which.min(cp_table[, "xerror"])
+
+  threshold <- cp_table[idx_min, "xerror"] +
+    cp_table[idx_min, "xstd"]
+
+  cp_1se <- max(
+    cp_table[cp_table[, "xerror"] <= threshold, "CP"]
+  )
+
+  fit_pruned <- prune(fit, cp = cp_1se)
+
+  svglite(
+    file.path(outdir, "plot_tree_whichbest.svg"),
+    width = 12,
+    height = 8
+  )
+
+  rpart.plot(
+    fit_pruned,
+    type = 2,
+    extra = 104,
+    fallen.leaves = TRUE,
+    roundint = FALSE
+  )
+
+  dev.off()
+
+  saveRDS(
+    fit_pruned,
+    file.path(outdir, "tree_whichbest.rds")
+  )
+}
 
 # 4. Selection metrics: x1 is true positive; x2 is true negative.
-long[, `:=`(Sensitivity = selected1, Specificity = 1 - selected2)]
-long[, `:=`(tp = selected1, fp = selected2, fn = 1 - selected1)]
-#long[, precision := fifelse(tp + fp > 0, tp / (tp + fp), NA_real_)]
-long[, F1 := fifelse(2 * tp + fp + fn > 0, 2 * tp / (2 * tp + fp + fn), NA_real_)]
+# long[, `:=`(Sensitivity = selected1, Specificity = 1 - selected2)]
+# long[, `:=`(tp = selected1, fp = selected2, fn = 1 - selected1)]
+# #long[, precision := fifelse(tp + fp > 0, tp / (tp + fp), NA_real_)]
+# long[, F1 := fifelse(2 * tp + fp + fn > 0, 2 * tp / (2 * tp + fp + fn), NA_real_)]
 selection_overall <- long[, .(n = .N,
                               Sensitivity = mean(Sensitivity, na.rm = TRUE),
                               Specificity = mean(Specificity, na.rm = TRUE),
@@ -329,7 +576,8 @@ g_selection <- ggplot(
   facet_grid(
     metric ~ condition,
     scales = "free_x",
-    space = "free_x"
+    space = "free_x",
+    labeller = labeller(condition = condition_labels)
   ) +
   scale_x_discrete(
     labels = function(x) sub("^.*?__", "", x)
@@ -385,7 +633,10 @@ ggsave(
 
 
 # 6. Bias for beta1 and tau2. For cubic models, interpret beta1 carefully.
-long[, `:=`(bias_beta1 = beta1 - true_beta, bias_tau2 = tau2 - true_tau2)]
+long[, `:=`(
+  bias_beta1 = beta1 - true_beta_linear,
+  bias_tau2 = tau2 - true_tau2_linear
+)]
 bias_long <- melt(long, id.vars = c("rownum", "algorithm", conditions),
                   measure.vars = c("bias_beta1", "bias_tau2"),
                   variable.name = "parameter", value.name = "bias")
@@ -447,6 +698,53 @@ ggsave(file.path(outdir, "g_speed.pdf"), g_speed, device = "pdf", width = 15, he
 speed_summary <- runtime_long[, summarize_distribution(runtime), by = .(algorithm)]
 
 write_csv(speed_summary, "08_speed_ratios_overall.csv")
+
+# Interaction between I2 and vi_sd
+precision_performance <- long[, .(
+  error = mean(test_relative_error, na.rm = TRUE)
+), by = .(algorithm, i2, vi_sd)]
+
+precision_performance[, vi_sd := factor(vi_sd)]
+
+g_precision <- ggplot(
+  precision_performance,
+  aes(
+    x = factor(i2),
+    y = error,
+    color = algorithm,
+    shape = algorithm,
+    linetype = algorithm,
+    group = algorithm
+  )
+) +
+  geom_line() +
+  geom_point() +
+  facet_wrap(
+    ~ vi_sd,
+    labeller = label_both
+  ) +
+  algorithm_scales() +
+  labs(
+    x = expression(I^2),
+    y = "Mean relative prediction error",
+    color = "Algorithm",
+    shape = "Algorithm",
+    linetype = "Algorithm"
+  ) +
+  theme_bw() +
+  theme(legend.position = "bottom")
+
+ggsave(
+  file.path(outdir, "precision_interaction.pdf"),
+  g_precision,
+  width = 10,
+  height = 5
+)
+
+write_csv(
+  precision_performance,
+  "09_precision_interaction.csv"
+)
 
 time_file <- file.path("output", "time.log")
 sim_time <- NA_real_

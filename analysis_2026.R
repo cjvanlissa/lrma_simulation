@@ -78,9 +78,9 @@ long[, algorithm := factor(algorithm, levels = algorithms)]
 write_csv <- function(x, name) {
   z <- copy(x)
   if ("algorithm" %in% names(z)) {
-    z[, algorithm_id := as.character(algorithm)]
-    z[, algorithm := label_algorithm(algorithm_id)]
+    z[, algorithm := label_algorithm(algorithm)]
   }
+
   fwrite(z, file.path(outdir, name))
 }
 
@@ -200,9 +200,30 @@ write_csv(summarize_metrics(selection_metrics), "02_selection_overall.csv")
 plot_marginal(long, selection_metrics, "02_selection.pdf", bounded = TRUE)
 
 # 3. Parameter estimation ------------------------------------------------
-bias_metrics <- c("bias_beta1", "bias_tau2", "abs_bias_beta1", "abs_bias_tau2")
-write_csv(summarize_metrics(bias_metrics), "03_bias_overall.csv")
-plot_marginal(long, bias_metrics, "03_bias.pdf")
+
+bias_by_condition <- long[, .(
+  bias_beta1 = mean(bias_beta1, na.rm = TRUE),
+  bias_tau2 = mean(bias_tau2, na.rm = TRUE),
+  var_beta1 = var(bias_beta1, na.rm = TRUE),
+  var_tau2 = var(bias_tau2, na.rm = TRUE)
+), by = c("algorithm", conditions)]
+
+bias_metrics <- c(
+  "bias_beta1", "bias_tau2",
+  "var_beta1", "var_tau2"
+)
+
+bias_overall <- bias_by_condition[, lapply(
+  .SD, mean, na.rm = TRUE
+), by = algorithm, .SDcols = bias_metrics]
+bias_overall <- bias_overall[, c(1, 2,4,3,5)]
+write_csv(bias_overall, "03_bias_overall.csv")
+
+plot_marginal(
+  bias_by_condition,
+  bias_metrics,
+  "03_bias.pdf"
+)
 
 # 4. Runtime -------------------------------------------------------------
 # CV solutions share one fitting runtime; count each procedure once.

@@ -54,14 +54,22 @@ long <- rbindlist(lapply(algorithms, function(a) {
   sel <- as.matrix(dat[, ..selection])
   stopifnot(all(is.na(sel) | sel %in% c(0, 1)))
   z <- copy(dat[, c("rownum", conditions), with = FALSE])
-  z[, `:=`(algorithm = a,
-           train_r2 = dat[[cols[1L]]], test_r2 = dat[[cols[2L]]],
-           Sensitivity = rowMeans(sel[, 1:6, drop = FALSE]),
-           Specificity = 1 - rowMeans(sel[, 7:12, drop = FALSE]),
-           bias_beta1 = dat[[cols[3L]]] - dat$true_beta_linear,
-           bias_tau2 = dat[[cols[4L]]] - dat$true_tau2_linear)]
-  z[, `:=`(Accuracy = (Sensitivity + Specificity) / 2,
-           abs_bias_beta1 = abs(bias_beta1), abs_bias_tau2 = abs(bias_tau2))]
+  z[, `:=`(
+    algorithm = a,
+    train_r2 = dat[[cols[1L]]],
+    test_r2 = dat[[cols[2L]]],
+    Sensitivity = rowMeans(sel[, 1:6, drop = FALSE]),
+    Specificity = 1 - rowMeans(sel[, 7:12, drop = FALSE]),
+    bias_beta1 = dat[[cols[3L]]] - dat$true_beta_linear,
+    bias_tau2 = dat[[cols[4L]]] - dat$true_tau2_linear
+  )]
+
+  z[, `:=`(
+    Accuracy = (Sensitivity + Specificity) / 2,
+    F1 = 2 * Sensitivity / (2 + Sensitivity - Specificity),
+    abs_bias_beta1 = abs(bias_beta1),
+    abs_bias_tau2 = abs(bias_tau2)
+  )]
   z
 }))
 long[, algorithm := factor(algorithm, levels = algorithms)]
@@ -187,7 +195,7 @@ write_csv(r2_overall, "01_r2_overall.csv")
 plot_marginal(long, c("test_r2"), "01_r2.pdf")
 
 # 2. Moderator selection -------------------------------------------------
-selection_metrics <- c("Sensitivity", "Specificity", "Accuracy")
+selection_metrics <- c("Sensitivity", "Specificity", "F1")
 write_csv(summarize_metrics(selection_metrics), "02_selection_overall.csv")
 plot_marginal(long, selection_metrics, "02_selection.pdf", bounded = TRUE)
 
@@ -220,7 +228,7 @@ plot_marginal(runtime_long, c("runtime", "difference", "ratio"), "04_runtime.pdf
 
 metrics <- c(
   "test_r2",
-  "Accuracy",
+  "F1",
   "bias_beta1",
   "bias_tau2",
   "abs_bias_beta1",

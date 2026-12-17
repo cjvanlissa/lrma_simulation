@@ -118,96 +118,130 @@ run_rma <- function(data, max_mods = 12) {
 }
 
 run_2step <- function(data, max_mods = 12, folds = 5) {
-  guard_model("run_2step", max_mods, "cv", {
-    out <- rep(NA, max_mods)
-    tstart <- Sys.time()
-    models <- tryCatch({
-      fit_las <- glmnet::cv.glmnet(
-        x = as.matrix(data$training[, -c(1:2)]),
-        y = data$training$yi,
-        alpha = 1,
-        foldid = simulation_folds(folds, nrow(data$training))
-      )
-      mods_min <- as.matrix(
-        data$training[
-          , -c(
-            1, 2,
-            which(coef(fit_las, s = "lambda.min")[-1, 1] == 0) + 2
-          ),
-          drop = FALSE
-        ]
-      )
-      res_min <- suppressWarnings(metafor::rma(
-        yi = data$training$yi,
-        vi = data$training$vi,
-        mods = if (ncol(mods_min)) mods_min else NULL
-      ))
-      mods_1se <- as.matrix(
-        data$training[
-          , -c(
-            1, 2,
-            which(coef(fit_las, s = "lambda.1se")[-1, 1] == 0) + 2
-          ),
-          drop = FALSE
-        ]
-      )
-      res_1se <- suppressWarnings(metafor::rma(
-        yi = data$training$yi,
-        vi = data$training$vi,
-        mods = if (ncol(mods_1se)) mods_1se else NULL
-      ))
-    }, error = function(e) { warning(conditionMessage(e), call. = FALSE); NULL })
-    runtime <- as.numeric(difftime(Sys.time(), tstart, units = "secs"))
-    if(!is.null(models)){
-      fits_min <- c(
-        simulation_accuracy(data,
-                            fit = res_min,
-                            newdata = res_min$X[, -1, drop = FALSE],
-                            split = "train", observed = data$training$yi
-        ),
-        simulation_accuracy(data,
-                            fit = res_min,
-                            newdata = as.matrix(
-                              data$testing[, rownames(res_min$b)[-1], drop = FALSE]
-                            ),
-                            split = "test", observed = data$testing$yi,
-                            ymean = mean(data$training$yi)
-        ),
-        tau2 = res_min$tau2,
-        beta1 = tryCatch(
-          res_min$b["X1", 1],
-          error = function(e) 0
-        )
-      )
-      fits_1se <- c(
-        simulation_accuracy(data,
-                            fit = res_1se,
-                            newdata = res_1se$X[, -1, drop = FALSE],
-                            split = "train", observed = data$training$yi
-        ),
-        simulation_accuracy(data,
-                            fit = res_1se,
-                            newdata = as.matrix(
-                              data$testing[, rownames(res_1se$b)[-1], drop = FALSE]
-                            ),
-                            split = "test", observed = data$testing$yi,
-                            ymean = mean(data$training$yi)
-        ),
-        tau2 = res_1se$tau2,
-        beta1 = tryCatch(
-          res_1se$b["X1", 1],
-          error = function(e) 0
-        )
-      )
 
-      out_1se <- out_min <- rep(NA, max_mods)
-      out_min <- selection_indicators(data, rownames(res_min$b)[-1L], max_mods)
-      out_1se <- selection_indicators(data, rownames(res_1se$b)[-1L], max_mods)
-      out <- c(fits_min, out_min, fits_1se, out_1se, runtime)
-    } else {
-      out <- c(rep(NA_real_, 2L * (n_fit_metrics() + max_mods)), as.numeric(runtime))
+  guard_model("run_2step", max_mods, "cv", {
+
+    n_fit <- n_fit_metrics() + max_mods
+
+    train <- data$training
+    test <- data$testing
+
+    mods <- setdiff(names(train), c("yi", "vi"))
+
+    tstart <- Sys.time()
+
+    # LASSO moderator selection
+    fit_las <- tryCatch(
+      glmnet::cv.glmnet(
+        x = as.matrix(train[, mods, drop = FALSE]),
+        y = train$yi,
+        alpha = 1,
+        foldid = simulation_folds(folds, nrow(train))
+      ),
+      error = function(e) {
+        warning(conditionMessage(e), call. = FALSE)
+        NULL
+      }
+    )
+
+    # Refit selected moderators
+    refit <- function(s) {
+
+      if (is.null(fit_las))
+        return(NULL)
+
+      tryCatch({
+
+        b <- as.matrix(coef(fit_las, s = s))
+        selected <- mods[b[mods, 1L] != 0]
+
+        if (length(selected)) {
+
+          metafor::rma(
+            yi = train$yi,
+            vi = train$vi,
+            mods = as.matrix(train[, selected, drop = FALSE])
+          )
+
+        } else {
+
+          metafor::rma(
+            yi = train$yi,
+            vi = train$vi
+          )
+
+        }
+
+      }, error = function(e) {
+        warning("Two-step (", s, "): ",
+                conditionMessage(e), call. = FALSE)
+        NULL
+      })
     }
-    out
+
+    res_min <- refit("lambda.min")
+    res_1se <- refit("lambda.1se")
+
+    runtime <- as.numeric(
+      difftime(Sys.time(), tstart, units = "secs")
+    )
+
+    # Evaluate each solution independently
+    evaluate <- function(fit) {
+
+      if (is.null(fit))
+        return(rep(NA_real_, n_fit))
+
+      tryCatch({
+
+        selected <- rownames(fit$b)[-1L]
+
+        accuracy_train <- simulation_accuracy(
+          data,
+          fit = fit,
+          newdata = NULL,
+          split = "train",
+          observed = train$yi
+        )
+
+        accuracy_test <- simulation_accuracy(
+          data,
+          fit = fit,
+          newdata = as.matrix(test[, selected, drop = FALSE]),
+          split = "test",
+          observed = test$yi,
+          ymean = mean(train$yi)
+        )
+
+        beta1 <- if (mods[1L] %in% selected) {
+          unname(fit$b[mods[1L], 1L])
+        } else {
+          0
+        }
+
+        out <- c(
+          accuracy_train,
+          accuracy_test,
+          tau2 = fit$tau2,
+          beta1 = beta1,
+          selection_indicators(data, selected, max_mods)
+        )
+
+        stopifnot(length(out) == n_fit)
+
+        out
+
+      }, error = function(e) {
+        warning(conditionMessage(e), call. = FALSE)
+        rep(NA_real_, n_fit)
+      })
+    }
+
+    c(
+      evaluate(res_min),
+      evaluate(res_1se),
+      runtime
+    )
   })
 }
 
@@ -436,15 +470,12 @@ run_lrma <- function(data, folds, max_mods = 12) {
       })
     }
 
-    out <- c(
+    c(
       evaluate("min"),
       evaluate("1se"),
       runtime
     )
 
-    attr(out, "lambda") <- models$cv_results$lambda
-
-    out
   })
 }
 

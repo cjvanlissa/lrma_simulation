@@ -112,11 +112,11 @@ hyper_parameters <- list(
   reps = seq_len(100),
   k_train = c(20L, 50L, 100L, 200L),
   i2 = c(.25, .50, .90),
-  vi_sd = c(.5, 1.5),
+  vi_sd = 1,
   r2 = c(.05, .20, .50),
   moderators = 12L,
   rho = c(0, .3, .7),
-  model = c("linear", "cubic")
+  model = "linear"
 )
 
 summarydata <- expand.grid(hyper_parameters, stringsAsFactors = FALSE)

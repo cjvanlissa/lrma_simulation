@@ -192,12 +192,12 @@ r2_overall <- summarize_metrics(c("train_r2", "test_r2", "r2_diff"))
 setnames(r2_overall, c("train_r2", "test_r2", "r2_diff"),
          c("mean_r2.train", "mean_r2.test", "mean_r2.diff"))
 write_csv(r2_overall, "01_r2_overall.csv")
-plot_marginal(long, c("test_r2"), "01_r2.pdf")
+plot_marginal(long, c("test_r2"), "Supplemental_Figure_1_r2.pdf")
 
 # 2. Moderator selection -------------------------------------------------
 selection_metrics <- c("Sensitivity", "Specificity", "F1")
 write_csv(summarize_metrics(selection_metrics), "02_selection_overall.csv")
-plot_marginal(long, selection_metrics, "02_selection.pdf", bounded = TRUE)
+plot_marginal(long, selection_metrics, "Supplemental_Figure_2_selection.pdf", bounded = TRUE)
 
 # 3. Parameter estimation ------------------------------------------------
 
@@ -222,7 +222,7 @@ write_csv(bias_overall, "03_bias_overall.csv")
 plot_marginal(
   bias_by_condition,
   bias_metrics,
-  "03_bias.pdf"
+  "Supplemental_Figure_3_bias.pdf"
 )
 
 # 4. Runtime -------------------------------------------------------------
@@ -243,7 +243,7 @@ runtime_overall <- runtime_long[, .(mean_runtime = mean_valid(runtime),
 runtime_overall[, algorithm := factor(algorithm, levels = runtime_ids)]
 setorder(runtime_overall, algorithm)
 write_csv(runtime_overall, "04_runtime_overall.csv")
-plot_marginal(runtime_long, c("runtime", "difference", "ratio"), "04_runtime.pdf", ids = runtime_ids)
+plot_marginal(runtime_long, c("runtime", "difference", "ratio"), "Supplemental_Figure_4_runtime.pdf", ids = runtime_ids)
 
 # Combine effect sizes across all outcome metrics --------------------------
 
